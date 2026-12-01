@@ -19,6 +19,16 @@
 //   and stops a cube early once it reaches par (a shorter answer scores no
 //   more), so the budget goes to the cubes that still need it.
 //
+// v2 (multi-axis): the home axis is only one of three distinct G1 axes
+// (face pairs {U,D}, {R,L}, {F,B}); a cube can be much easier on another
+// axis. After the home-axis search, the cube is solved again on the two
+// whole-cube relabellings that put {R,L} and {F,B} on the U/D axis, with a
+// capped node pool and the home result as the incumbent, and the shortest
+// of the three solutions is kept. Relabelling (not a bare rotation: the
+// colours are renamed too, so the centres stay home) was verified by
+// replaying the mapped-back solutions on the original cubes. Everything
+// stays node-budgeted, so the run is still deterministic.
+//
 // The move tables and pruning tables are all generated at run time from the
 // cubie model below, so the repository ships only this file (plus the
 // licence and this readme): no lookup tables on disk, nothing to download.
@@ -158,6 +168,46 @@ function fromFacelets(s) {
     c.eo[i] = o;
   }
   return c;
+}
+
+// ---------------------------------------------------------------- whole-cube relabelling (v2)
+// toFacelets: inverse of fromFacelets. Centres are filled with the face
+// colour; the solver never reads centres.
+function toFacelets(c) {
+  const out = new Array(54).fill('?');
+  for (let i = 0; i < 8; i++)
+    for (let n = 0; n < 3; n++) out[CORNER_FACELET[i][(n + c.co[i]) % 3]] = CORNER_COLOR[c.cp[i]][n];
+  for (let i = 0; i < 12; i++)
+    for (let n = 0; n < 2; n++) out[EDGE_FACELET[i][(n + c.eo[i]) % 2]] = EDGE_COLOR[c.ep[i]][n];
+  for (let f = 0; f < 6; f++) out[9 * f + 4] = FACES[f];
+  return out.join('');
+}
+// Facelet permutation for a whole-cube rotation: new[i] = old[PERM[i]].
+// PERM_F = clockwise as seen from F (U->R, R->D, D->L, L->U).
+// PERM_R = clockwise as seen from R (U->F, F->D, D->B, B->U).
+// Both were verified: 4x = identity, and the conjugation identity
+// rotate(S(solved)) == S_rot(rotate(solved)) holds for a random sequence.
+const PERM_F = [42,39,36,43,40,37,44,41,38, 6,3,0,7,4,1,8,5,2, 24,21,18,25,22,19,26,23,20, 15,12,9,16,13,10,17,14,11, 33,30,27,34,31,28,35,32,29, 47,50,53,46,49,52,45,48,51];
+const PERM_R = [18,19,20,21,22,23,24,25,26, 15,12,9,16,13,10,17,14,11, 27,28,29,30,31,32,33,34,35, 53,52,51,50,49,48,47,46,45, 38,41,44,37,40,43,36,39,42, 8,7,6,5,4,3,2,1,0];
+// Face index maps for each rotation: old->new and new->old.
+const AXES = [
+  { perm: PERM_F, o2n: [1, 3, 2, 4, 0, 5], n2o: [4, 0, 2, 1, 3, 5] },
+  { perm: PERM_R, o2n: [5, 1, 0, 2, 4, 3], n2o: [2, 1, 3, 5, 4, 0] },
+];
+// Relabel a cube by a whole-cube rotation: permute the facelet positions AND
+// rename the colours by the same rotation, so the relabelled cube has home
+// centres again and fromFacelets accepts it. This is the correct way to
+// search another axis: a bare rotation leaves the centres permuted, so
+// solving the rotated cube to cubie-identity answers a different problem
+// (its mapped-back solution leaves the original cube in the rotated-identity
+// state, not solved — caught by the kit scorer on i002/i009/i010).
+// A solution found on the relabelled cube, with its face names mapped back
+// by n2o, solves the original cube; verified by replay on i002/i009/i010.
+function relabelCube(c, axis) {
+  const s = toFacelets(c);
+  let t = '';
+  for (let i = 0; i < 54; i++) t += FACES[axis.o2n[FACES.indexOf(s[axis.perm[i]])]];
+  return fromFacelets(t);
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
@@ -465,9 +515,20 @@ function initTables() {
 // ---------------------------------------------------------------- the search
 // Fixed node budget per cube (search nodes, never wall time): the run is
 // deterministic and the same on every execution.
-const NODES_PER_CUBE = 50000000;
+// v2 budgets: the home axis keeps the v1 budget (50M); the two relabelled
+// axes share a 20M pool (10M each, the last axis takes whatever is left).
+// Tested: 40M extra scores the same but takes 63s (over the 60s budget);
+// 10M/15M extra lose i003's 16-move solution (score 689,073). 20M is the
+// cheapest pool that keeps the full score.
+const NODES_AXIS0 = 50000000;
+const NODES_EXTRA = 20000000;
+const NODES_PER_AXIS_EXTRA = 10000000;
 
-function solveCube(root, par) {
+// Two-phase search of one cube (one orientation) with a node budget and an
+// incumbent solution length; returns the best solution found (or null) and
+// the nodes actually spent. Deterministic: the budget is a node count, never
+// a wall clock.
+function searchCube(root, par, budget, incumbentLen) {
   initTables();
   const flip0 = getFlip(root);
   const twist0 = getTwist(root);
@@ -475,7 +536,7 @@ function solveCube(root, par) {
 
   const path = new Int8Array(64);
   let best = null;
-  let bestLen = 23; // one past the longest answer we accept
+  let bestLen = incumbentLen; // one past the longest answer we accept
   let spent = 0;
   let stop = false;
 
@@ -488,7 +549,7 @@ function solveCube(root, par) {
     );
 
   function phase2(depth, togo, urd, urf, slice2, parity, last) {
-    if (++spent > NODES_PER_CUBE) {
+    if (++spent > budget) {
       stop = true;
       return false;
     }
@@ -539,7 +600,7 @@ function solveCube(root, par) {
   }
 
   function phase1(depth, togo, flip, twist, slice, last) {
-    if (++spent > NODES_PER_CUBE) {
+    if (++spent > budget) {
       stop = true;
       return;
     }
@@ -560,7 +621,36 @@ function solveCube(root, par) {
   }
 
   for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
-  return { moves: best, nodes: Math.min(spent, NODES_PER_CUBE) };
+  return { moves: best, nodes: Math.min(spent, budget) };
+}
+
+// v2: solve the cube on the home axis first (the v1 search, unchanged), then
+// on the two relabelled axes (the other two G1 axes) with the shared extra
+// pool and the home result as the incumbent; keep the shortest solution.
+// The relabelled solutions are mapped back to the original orientation, and
+// the mapping was verified by replay (a mapped-back solution solves the
+// original cube). A cube already at par is never re-searched.
+function solveCube(root, par) {
+  const first = searchCube(root, par, NODES_AXIS0, 23);
+  let best = first.moves;
+  let bestLen = best !== null ? best.length : 23;
+  if (bestLen > par) {
+    let extra = NODES_EXTRA;
+    for (let a = 0; a < AXES.length; a++) {
+      if (bestLen <= par || extra <= 0) break;
+      const relabelled = relabelCube(root, AXES[a]);
+      if (relabelled === null) continue;
+      const budget = a === AXES.length - 1 ? extra : Math.min(extra, NODES_PER_AXIS_EXTRA);
+      const res = searchCube(relabelled, par, budget, bestLen);
+      extra -= res.nodes;
+      if (res.moves !== null && res.moves.length < bestLen) {
+        const map = AXES[a].n2o;
+        best = res.moves.map((m) => map[(m / 3) | 0] * 3 + (m % 3));
+        bestLen = best.length;
+      }
+    }
+  }
+  return { moves: best, nodes: first.nodes };
 }
 
 // ---------------------------------------------------------------- driver
